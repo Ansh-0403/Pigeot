@@ -219,6 +219,11 @@ def main() -> None:
     print("test:", json.dumps(results, indent=2), flush=True)
 
     torch.save(clf.state_dict(), run / "text_country.pt")
+    # everything pigeot/predict.py needs to score a new image without reloading the training data
+    np.savez(run / "predict_bundle.npz", img_mean=mean, img_std=std, txt_mean=t_mean, txt_std=t_std,
+             countries=np.array(countries), log_prior=log_prior, hidden=args.hidden)
+    (run / "stop_names.json").write_text(json.dumps(sorted(stop) if args.gazetteer else [], ensure_ascii=False),
+                                         encoding="utf-8")
     (run / "metrics.json").write_text(json.dumps({
         "args": vars(args), "chosen": {"w": w, "b": b, "t": t, "g": g, "sigma": sg, "minpop": mp},
         "gazetteer": n_names, "val_text_country_acc": best,

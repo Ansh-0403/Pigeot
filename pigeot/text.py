@@ -120,7 +120,7 @@ def classify_box(b: dict, frequent: set, min_conf: float = 0.3, min_alnum: int =
 
 def clean_record(rec: dict, frequent: set, **kw) -> dict:
     """Split an OCR record's boxes into scene text, overlays and noise."""
-    out = {"id": rec["id"], "scene": [], "n_overlay": 0, "n_noise": 0}
+    out = {"id": rec.get("id"), "scene": [], "n_overlay": 0, "n_noise": 0}
     for b in rec["boxes"]:
         kind = classify_box(b, frequent, **kw)
         if kind == "scene":

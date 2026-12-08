@@ -132,6 +132,42 @@ def recognise_all(reader, crops: list, batch_size: int = 16) -> list:
     return out
 
 
+def make_box(reads: dict, j: int, w: int, h: int) -> dict:
+    """One output box from every recogniser's reading of crop j."""
+    pts = np.asarray(reads["latin"][j][0], dtype=float)
+    x0, y0 = pts.min(0)
+    x1, y1 = pts.max(0)
+    best = pick_reading(reads, j)
+    return {
+        "xyxy": [round(x0 / w, 4), round(y0 / h, 4), round(x1 / w, 4), round(y1 / h, 4)],
+        "text": reads[best][j][1],
+        "conf": round(reads[best][j][2], 4),
+        "reader": best,
+        "confs": [round(reads[n][j][2], 4) for n in reads],
+    }
+
+
+def load_readers():
+    """The CRAFT detector and one recogniser per script group, all on the GPU."""
+    import easyocr
+    detector = easyocr.Reader(["en"], gpu=True, recognizer=False, verbose=False)
+    readers = {name: easyocr.Reader(langs, gpu=True, detector=False, verbose=False)
+               for name, langs in SCRIPT_GROUPS.items()}
+    return detector, readers
+
+
+def ocr_image(img: np.ndarray, detector, readers: dict, min_height: int = 10) -> dict:
+    """OCR record for a single image, in the same format as the .jsonl output."""
+    h, w = img.shape[:2]
+    hor, free = detector.detect(img)
+    crops = crops_for(img, hor[0], free[0], min_height)
+    rec = {"w": w, "h": h, "boxes": []}
+    if crops:
+        reads = {name: recognise_all(r, crops) for name, r in readers.items()}
+        rec["boxes"] = [make_box(reads, j, w, h) for j in range(len(crops))]
+    return rec
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--split", default="test")
@@ -142,8 +178,6 @@ def main() -> None:
                     help="skip text boxes shorter than this in pixels (unreadable at 512 px image height)")
     ap.add_argument("--text-batch", type=int, default=64, help="images with text to collect per recognition pass")
     args = ap.parse_args()
-
-    import easyocr
 
     root = DATA / "osv5m"
     df = pd.read_parquet(root / f"{args.split}.parquet", columns=["id", "path"])
@@ -167,9 +201,7 @@ def main() -> None:
     if df.empty:
         return
 
-    detector = easyocr.Reader(["en"], gpu=True, recognizer=False, verbose=False)
-    readers = {name: easyocr.Reader(langs, gpu=True, detector=False, verbose=False)
-               for name, langs in SCRIPT_GROUPS.items()}
+    detector, readers = load_readers()
     names = list(readers)
 
     pending, pending_crops = [], []  # images with text waiting for a batched recognition pass
@@ -179,19 +211,7 @@ def main() -> None:
             return
         reads = {name: recognise_all(readers[name], pending_crops) for name in names}
         for rec, lo, hi in pending:
-            for j in range(lo, hi):
-                pts = np.asarray(reads["latin"][j][0], dtype=float)
-                x0, y0 = pts.min(0)
-                x1, y1 = pts.max(0)
-                best = pick_reading(reads, j)
-                rec["boxes"].append({
-                    "xyxy": [round(x0 / rec["w"], 4), round(y0 / rec["h"], 4),
-                             round(x1 / rec["w"], 4), round(y1 / rec["h"], 4)],
-                    "text": reads[best][j][1],
-                    "conf": round(reads[best][j][2], 4),
-                    "reader": best,
-                    "confs": [round(reads[n][j][2], 4) for n in names],
-                })
+            rec["boxes"] = [make_box(reads, j, rec["w"], rec["h"]) for j in range(lo, hi)]
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         pending.clear()
         pending_crops.clear()

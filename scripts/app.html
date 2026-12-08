@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PIGEOT: where was this photo taken?</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1d2330; --muted:#667085; --line:#e4e7ec;
+          --scene:#12b76a; --overlay:#f04438; --noise:#98a2b3; --guess:#2e6ff2; --truth:#12b76a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:14px 24px; display:flex; align-items:center; gap:16px; border-bottom:1px solid var(--line); background:var(--card); }
+  header h1 { font-size:18px; margin:0; }
+  header .sub { color:var(--muted); font-size:13px; }
+  #status { margin-left:auto; font-size:13px; padding:4px 10px; border-radius:99px; background:#fff4e5; color:#9a5b00; }
+  #status.ready { background:#e7f8ef; color:#067647; }
+  #status.error { background:#fdecea; color:#b42318; }
+  main { display:grid; grid-template-columns: minmax(0,1.1fr) minmax(0,1fr); gap:20px; padding:20px 24px; }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
+  #drop { border:2px dashed #c5ccd6; border-radius:12px; min-height:340px; display:flex; flex-direction:column;
+          align-items:center; justify-content:center; gap:12px; text-align:center; color:var(--muted); cursor:pointer; position:relative; }
+  #drop.over { border-color:var(--guess); background:#eef4ff; }
+  #drop canvas { max-width:100%; display:none; border-radius:8px; }
+  #drop.has-image { border-style:solid; border-color:var(--line); cursor:default; padding:8px; min-height:0; }
+  #drop.has-image .hint { display:none; }
+  #drop.has-image canvas { display:block; }
+  .buttons { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+  button { font:inherit; padding:8px 14px; border-radius:8px; border:1px solid var(--line); background:var(--card); cursor:pointer; }
+  button.primary { background:var(--guess); border-color:var(--guess); color:#fff; }
+  button:disabled { opacity:.5; cursor:default; }
+  .legend { display:flex; gap:14px; font-size:13px; color:var(--muted); margin-top:10px; flex-wrap:wrap; }
+  .sw { display:inline-block; width:12px; height:12px; border-radius:3px; vertical-align:-1px; margin-right:5px; }
+  #map { height:360px; border-radius:10px; }
+  #nomap { display:none; color:var(--muted); font-size:13px; padding:8px 0; }
+  .answer { font-size:22px; font-weight:600; margin:2px 0 4px; }
+  .muted { color:var(--muted); font-size:13px; }
+  .err-good { color:#067647; } .err-bad { color:#b42318; }
+  h3 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:16px 0 6px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  td { padding:4px 6px; border-bottom:1px solid var(--line); }
+  td.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .bar { height:6px; background:#dbe6ff; border-radius:3px; }
+  .bar > i { display:block; height:100%; background:var(--guess); border-radius:3px; }
+  .chip { display:inline-block; padding:2px 8px; border-radius:99px; font-size:13px; margin:2px 4px 2px 0; }
+  .chip.scene { background:#e7f8ef; color:#067647; } .chip.overlay { background:#fdecea; color:#b42318; text-decoration:line-through; }
+  .chip.noise { background:#f2f4f7; color:#667085; text-decoration:line-through; }
+  #result { display:none; }
+  #busy { display:none; color:var(--muted); }
+  pre { white-space:pre-wrap; font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <div><h1>PIGEOT</h1><div class="sub">Image geolocation: StreetCLIP + multi-script OCR + GeoNames</div></div>
+  <div id="status">starting</div>
+</header>
+<main>
+  <section>
+    <div class="card">
+      <div id="drop">
+        <div class="hint"><div style="font-size:40px">&#128247;</div>
+          <div><b>Drop a photo here</b> or click to choose one</div>
+          <div class="muted">JPEG, PNG or WebP. Street-level photos work best.</div></div>
+        <canvas id="canvas"></canvas>
+      </div>
+      <input type="file" id="file" accept="image/*" hidden>
+      <div class="buttons">
+        <button id="pick">Choose photo</button>
+        <button id="rand">Random test image</button>
+        <button id="randText" class="primary">Random test image with text</button>
+      </div>
+      <div class="legend">
+        <span><span class="sw" style="background:var(--scene)"></span>scene text (used)</span>
+        <span><span class="sw" style="background:var(--overlay)"></span>camera overlay (removed)</span>
+        <span><span class="sw" style="background:var(--noise)"></span>unreadable (removed)</span>
+      </div>
+    </div>
+  </section>
+  <section>
+    <div class="card">
+      <div id="map"></div>
+      <div id="nomap">The map needs an internet connection; the guesses are listed below.</div>
+      <div class="legend">
+        <span><span class="sw" style="background:var(--guess)"></span>model's guesses (size = probability)</span>
+        <span><span class="sw" style="background:var(--truth)"></span>true location (test images)</span>
+        <span><span class="sw" style="background:#98a2b3"></span>vision-only guess</span>
+      </div>
+    </div>
+    <div class="card" style="margin-top:20px">
+      <div id="busy">Working on it...</div>
+      <div id="empty" class="muted">Results appear here.</div>
+      <div id="result"></div>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const regionName = (() => { try { const d = new Intl.DisplayNames(["en"], {type: "region"});
+  return c => { try { return d.of(c) || c; } catch { return c; } }; } catch { return c => c; } })();
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let ready = false, busy = false, pending = null, map = null, layer = null, currentImage = null, loadText = "";
+
+if (window.L) {
+  map = L.map("map", {worldCopyJump: true}).setView([20, 0], 2);
+  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+    {maxZoom: 18, attribution: "&copy; OpenStreetMap contributors"}).addTo(map);
+  layer = L.layerGroup().addTo(map);
+} else { $("map").style.display = "none"; $("nomap").style.display = "block"; }
+
+async function poll() {
+  const el = $("status");
+  try {
+    const s = await (await fetch("/status")).json();
+    if (s.status === "ready") {
+      el.textContent = "ready"; el.className = "ready"; ready = true;
+      if (pending) { const p = pending; pending = null; run(p.blob, p.name); }
+      else if (!currentImage) $("empty").textContent = "Results appear here.";
+      return;
+    }
+    if (s.status === "error") { el.textContent = "failed to load, see the console window"; el.className = "error";
+      $("busy").style.display = "none"; $("empty").style.display = "block";
+      $("empty").innerHTML = "<pre>" + esc(s.error) + "</pre>"; return; }
+    loadText = `loading models ${s.step} of ${s.steps}: ${s.status} (${s.elapsed} s)`;
+    el.textContent = loadText; el.className = "";
+    if (pending) $("busy").textContent = `Your photo will run as soon as the models are ready. ${loadText}`;
+    else if (!currentImage) $("empty").textContent =
+      "Loading the models. The first start can take a few minutes; you can already drop a photo and it will run when they are ready.";
+  } catch { el.textContent = "app not running: start it with run_app.bat"; el.className = "error"; }
+  setTimeout(poll, 1000);
+}
+function setButtons(on) { ["pick","rand","randText"].forEach(id => $(id).disabled = !on); }
+poll();
+
+$("pick").onclick = () => $("file").click();
+$("drop").onclick = () => { if (!currentImage) $("file").click(); };
+$("file").onchange = e => { if (e.target.files[0]) run(e.target.files[0], e.target.files[0].name); };
+["dragenter","dragover"].forEach(ev => $("drop").addEventListener(ev, e => { e.preventDefault(); $("drop").classList.add("over"); }));
+["dragleave","drop"].forEach(ev => $("drop").addEventListener(ev, e => { e.preventDefault(); $("drop").classList.remove("over"); }));
+$("drop").addEventListener("drop", e => { const f = e.dataTransfer.files[0]; if (f) run(f, f.name); });
+document.addEventListener("dragover", e => e.preventDefault());
+document.addEventListener("drop", e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) run(f, f.name); });
+async function randomImage(withText) {
+  try {
+    const {id} = await (await fetch("/random" + (withText ? "?text=1" : ""))).json();
+    const res = await fetch("/image/" + id);
+    if (!res.ok) throw new Error("could not load test image " + id);
+    run(await res.blob(), id + ".jpg");
+  } catch (err) { showError(err.message); }
+}
+function showError(msg) {
+  $("busy").style.display = "none"; $("empty").style.display = "none";
+  $("result").innerHTML = '<div class="err-bad">' + esc(msg) + "</div>"; $("result").style.display = "block";
+}
+$("rand").onclick = () => randomImage(false);
+$("randText").onclick = () => randomImage(true);
+
+async function run(blob, name) {
+  if (busy) return;
+  const img = await createImageBitmap(blob).catch(() => null);
+  currentImage = img || true;
+  if (img) drawImage(img, []);
+  $("empty").style.display = "none"; $("result").style.display = "none"; $("busy").style.display = "block";
+  if (!ready) {  // keep the latest photo and run it once the models are loaded
+    pending = {blob, name};
+    $("busy").textContent = `Your photo will run as soon as the models are ready. ${loadText}`;
+    return;
+  }
+  busy = true; setButtons(false);
+  $("busy").textContent = "Working on it...";
+  try {
+    const res = await fetch("/predict", {method: "POST", body: blob, headers: {"X-Filename": encodeURIComponent(name)}});
+    const r = await res.json();
+    if (!res.ok) throw new Error(r.error || res.statusText);
+    if (img) drawImage(img, r.boxes);
+    show(r);
+  } catch (err) { showError(err.message); }
+  finally { busy = false; $("busy").style.display = "none"; setButtons(true); }
+}
+
+function drawImage(img, boxes) {
+  const c = $("canvas"), ctx = c.getContext("2d");
+  const scale = Math.min(1, 1400 / img.width);
+  c.width = img.width * scale; c.height = img.height * scale;
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+  $("drop").classList.add("has-image");
+  const colour = {scene: "#12b76a", overlay: "#f04438", noise: "#98a2b3"};
+  ctx.lineWidth = Math.max(2, c.width / 400);
+  ctx.font = `${Math.max(12, c.width / 60)}px system-ui, sans-serif`;
+  for (const b of boxes) {
+    const [x0, y0, x1, y1] = b.xyxy.map((v, i) => v * (i % 2 ? c.height : c.width));
+    ctx.strokeStyle = colour[b.kind]; ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+    const label = b.text.slice(0, 40), w = ctx.measureText(label).width + 8, h = parseInt(ctx.font) + 6;
+    const ty = y0 - h >= 0 ? y0 - h : y1;
+    ctx.fillStyle = colour[b.kind]; ctx.fillRect(x0, ty, w, h);
+    ctx.fillStyle = "#fff"; ctx.fillText(label, x0 + 4, ty + h - 6);
+  }
+}
+
+const km = v => v < 10 ? v.toFixed(1) + " km" : Math.round(v).toLocaleString() + " km";
+const place = g => `${regionName(g.country)} <span class="muted">(${g.lat.toFixed(2)}, ${g.lon.toFixed(2)})</span>`;
+
+function show(r) {
+  const g = r.guesses[0];
+  let h = `<div class="muted">Best guess</div><div class="answer">${place(g)}</div>`;
+  h += `<div class="muted">${(g.prob * 100).toFixed(0)}% probability for this cell &middot; ${r.seconds} s</div>`;
+  if (r.truth) {
+    const good = r.error_km <= 750 ? "err-good" : "err-bad";
+    h += `<h3>True location</h3><div>${place(r.truth)}</div>`;
+    h += `<div class="${good}"><b>Off by ${km(r.error_km)}</b></div>`;
+    h += `<div class="muted">Vision alone: off by ${km(r.vision_error_km)}${r.text_changed_guess ? " (the text changed the guess)" : ""}</div>`;
+  } else if (r.text_changed_guess) {
+    h += `<div class="muted">Vision alone guessed ${place(r.vision_guess)}; the text changed it.</div>`;
+  }
+  h += `<h3>Top 5 guesses</h3><table>`;
+  for (const x of r.guesses) h += `<tr><td>${place(x)}</td><td style="width:30%"><div class="bar"><i style="width:${(x.prob / r.guesses[0].prob * 100).toFixed(0)}%"></i></div></td><td class="num">${(x.prob * 100).toFixed(1)}%</td></tr>`;
+  h += `</table><h3>Text in the image</h3>`;
+  if (!r.boxes.length) h += `<div class="muted">No text found. The guess comes from the image alone.</div>`;
+  else h += r.boxes.map(b => `<span class="chip ${b.kind}" title="${b.kind}, ${b.reader} reader, conf ${b.conf.toFixed(2)}">${esc(b.text)}</span>`).join("");
+  if (r.boxes.length && !r.has_text) h += `<div class="muted">All of it was removed as overlay or noise, so the image alone decides.</div>`;
+  if (r.text_country) {
+    h += `<h3>What the text suggests</h3><div>` + r.text_country.map(c => `${regionName(c.country)} ${(c.prob * 100).toFixed(0)}%`).join(" &middot; ") + `</div>`;
+    if (r.language) h += `<div class="muted">Language ID: ${esc(r.language)}</div>`;
+  }
+  if (r.places && r.places.length) {
+    h += `<h3>Place names found (GeoNames)</h3>`;
+    h += r.places.map(p => `<div>"${esc(p.matched)}": ${p.largest.map(x => `${esc(x.name)}, ${regionName(x.country)}`).join("; ")}${p.homonyms > 3 ? ` <span class="muted">+${p.homonyms - 3} more</span>` : ""}</div>`).join("");
+  }
+  $("result").innerHTML = h; $("result").style.display = "block";
+  drawMap(r);
+}
+
+function drawMap(r) {
+  if (!map) return;
+  layer.clearLayers();
+  const pts = [];
+  r.guesses.slice().reverse().forEach((x, i) => {
+    const top = x === r.guesses[0];
+    L.circleMarker([x.lat, x.lon], {radius: 6 + 22 * Math.sqrt(x.prob), color: "#2e6ff2", weight: top ? 3 : 1,
+      fillOpacity: top ? 0.5 : 0.25}).bindTooltip(`${regionName(x.country)} ${(x.prob * 100).toFixed(1)}%`).addTo(layer);
+    pts.push([x.lat, x.lon]);
+  });
+  if (r.text_changed_guess) {
+    L.circleMarker([r.vision_guess.lat, r.vision_guess.lon], {radius: 7, color: "#667085", dashArray: "4", fillOpacity: 0.2})
+      .bindTooltip("vision-only guess").addTo(layer);
+    pts.push([r.vision_guess.lat, r.vision_guess.lon]);
+  }
+  if (r.truth) {
+    L.circleMarker([r.truth.lat, r.truth.lon], {radius: 8, color: "#12b76a", weight: 3, fillOpacity: 0.7})
+      .bindTooltip("true location").addTo(layer);
+    L.polyline([[r.truth.lat, r.truth.lon], [r.guesses[0].lat, r.guesses[0].lon]], {color: "#12b76a", dashArray: "6"}).addTo(layer);
+    pts.push([r.truth.lat, r.truth.lon]);
+  }
+  map.fitBounds(L.latLngBounds(pts).pad(0.4), {maxZoom: 6});
+}
+</script>
+</body>
+</html>

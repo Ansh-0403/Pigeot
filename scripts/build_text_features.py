@@ -36,6 +36,30 @@ def reading_order(boxes):
     return sorted(boxes, key=lambda b: (round(b["xyxy"][1] * 20), b["xyxy"][0]))
 
 
+def image_features(rec: dict, frequent: set, identifier, langs: list, no_filter: bool = False,
+                   min_conf: float = 0.3) -> dict:
+    """Scene text and every text feature except the sentence embedding, for one OCR record."""
+    if no_filter:
+        kept = [b for b in rec["boxes"] if b["text"].strip()]
+        c = {"scene": kept, "n_overlay": 0, "n_noise": len(rec["boxes"]) - len(kept)}
+    else:
+        c = clean_record(rec, frequent, min_conf=min_conf)
+    scene = reading_order(c["scene"])
+    text = " ; ".join(b["text"].strip() for b in scene)
+    f = {"text": text, "scene": scene, "n_boxes": len(rec["boxes"]), "n_overlay": c["n_overlay"],
+         "n_noise": c["n_noise"], "mask": float(bool(scene)),
+         "script": np.zeros(len(SCRIPTS), np.float32), "readers": np.zeros(10, np.float32),
+         "lang": np.zeros(len(langs), np.float32), "stats": np.zeros(3, np.float32)}
+    if scene:
+        f["script"] = script_histogram(text)
+        f["readers"] = np.max([b["confs"] for b in scene], axis=0).astype(np.float32)
+        f["stats"] = np.array([len(scene), np.mean([b["conf"] for b in scene]), np.log1p(len(text))], np.float32)
+        if sum(ch.isalpha() for ch in text) >= 3:  # language ID needs a few letters
+            ranked = dict(identifier.rank(text))
+            f["lang"] = np.array([ranked[name] for name in langs], np.float32)
+    return f
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--no-filter", action="store_true", help="keep overlays (only drop empty boxes)")
@@ -85,24 +109,12 @@ def main() -> None:
         mask = np.zeros(len(meta), np.float32)
         for i, img_id in enumerate(meta["id"]):
             rec = recs.get(img_id, {"id": img_id, "boxes": []})
-            if args.no_filter:
-                kept = [b for b in rec["boxes"] if b["text"].strip()]
-                c = {"scene": kept, "n_overlay": 0, "n_noise": len(rec["boxes"]) - len(kept)}
-            else:
-                c = clean_record(rec, frequent, min_conf=args.min_conf)
-            scene = reading_order(c["scene"])
-            text = " ; ".join(b["text"].strip() for b in scene)
-            texts.append(text)
-            rows.append({"id": img_id, "text": text, "n_boxes": len(rec["boxes"]), "n_scene": len(scene),
-                         "n_overlay": c["n_overlay"], "n_noise": c["n_noise"]})
-            if scene:
-                mask[i] = 1
-                script[i] = script_histogram(text)
-                readers[i] = np.max([b["confs"] for b in scene], axis=0)
-                stats[i] = [len(scene), np.mean([b["conf"] for b in scene]), np.log1p(len(text))]
-                if sum(ch.isalpha() for ch in text) >= 3:  # language ID needs a few letters
-                    ranked = dict(identifier.rank(text))
-                    lang[i] = [ranked[name] for name in langs]
+            f = image_features(rec, frequent, identifier, langs, args.no_filter, args.min_conf)
+            texts.append(f["text"])
+            rows.append({"id": img_id, "text": f["text"], "n_boxes": f["n_boxes"], "n_scene": len(f["scene"]),
+                         "n_overlay": f["n_overlay"], "n_noise": f["n_noise"]})
+            mask[i], script[i], readers[i], lang[i], stats[i] = (f[k] for k in
+                                                                ("mask", "script", "readers", "lang", "stats"))
 
         has = np.flatnonzero(mask)
         emb = np.zeros((len(meta), encoder.get_sentence_embedding_dimension()), np.float32)

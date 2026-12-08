@@ -12,6 +12,7 @@ matches are rarely near the image on the training split are learned as stop
 names (see learn_stop_names); everything else is kept.
 """
 import math
+import pickle
 import re
 import unicodedata
 from collections import defaultdict
@@ -47,13 +48,47 @@ def name_ok(n: str) -> bool:
 
 
 class Gazetteer:
-    def __init__(self, path: Path):
+    """Building the index from the 240k-line text file takes 30+ s, so the result is cached
+    next to it (<name>.index.pkl) and rebuilt only when the text file changes."""
+
+    def __init__(self, path: Path, cache: bool = True):
+        path = Path(path)
+        cache_file = path.with_suffix(".index.pkl")
+        stamp = (path.stat().st_size, path.stat().st_mtime_ns)
+        if cache and cache_file.exists():
+            try:
+                with open(cache_file, "rb") as f:
+                    c = pickle.load(f)
+                if c["stamp"] == stamp:
+                    self._from_cache(c)
+                    return
+            except Exception:  # unreadable or from an older version: rebuild it
+                pass
+        self._build(path)
+        if cache:
+            keys = list(self.index)
+            lengths = np.array([len(self.index[k]) for k in keys], np.int64)
+            c = {"stamp": stamp, "lat": self.lat, "lon": self.lon, "country": self.country, "name": self.name,
+                 "pop": self.pop, "keys": keys, "offsets": np.concatenate([[0], np.cumsum(lengths)]),
+                 "rows": np.concatenate([self.index[k] for k in keys]).astype(np.int32)}
+            tmp = cache_file.with_suffix(".tmp")
+            with open(tmp, "wb") as f:
+                pickle.dump(c, f, protocol=pickle.HIGHEST_PROTOCOL)
+            tmp.replace(cache_file)
+
+    def _from_cache(self, c: dict) -> None:
+        self.lat, self.lon, self.country, self.name, self.pop = c["lat"], c["lon"], c["country"], c["name"], c["pop"]
+        rows, off = c["rows"].astype(np.int64), c["offsets"]
+        self.index = {k: rows[off[i]:off[i + 1]] for i, k in enumerate(c["keys"])}
+
+    def _build(self, path: Path) -> None:
         df = pd.read_csv(path, sep="\t", header=None, names=COLS, usecols=range(19), quoting=3,
                          keep_default_na=False, dtype={"alternatenames": str, "country": str},
                          low_memory=False)
         self.lat = df.latitude.to_numpy(np.float32)
         self.lon = df.longitude.to_numpy(np.float32)
         self.country = df.country.to_numpy()
+        self.name = df.name.to_numpy()
         self.pop = pd.to_numeric(df.population, errors="coerce").fillna(0).to_numpy(np.float64)
         index = defaultdict(set)
         for i, (a, b, alts) in enumerate(zip(df.name, df.asciiname, df.alternatenames)):

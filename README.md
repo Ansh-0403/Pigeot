@@ -14,6 +14,16 @@ PIGEON's code is public, but its weights, geocells and training data are not, an
 
 Haversine label smoothing (τ = 75 km) and the linear geocell head follow the paper.
 
+## Try it on any photo
+
+Double-click `run_app.bat`. It starts a local web page at http://127.0.0.1:7860 (only this computer can reach it) and opens it in the browser. The models take 30-60 s to load; after that, drop a JPEG, PNG or WebP photo on the page. Each photo takes 0.1-2 s. The page shows:
+
+- the text OCR found, colour-coded as scene text (used), camera overlay or unreadable (both removed);
+- the top five geocells on a map, the country the text points to, and any GeoNames place names it matched;
+- for images from the OSV-5M test set (by file name, or the "Random test image" buttons), the true location and the error in km, next to the error of vision alone.
+
+The map tiles come from OpenStreetMap, so the map needs internet; everything else runs offline. From a terminal, `scripts\predict.py photo.jpg` prints the same result. Both need the trained runs `f_vision` and `tcf_gaz` (steps 7 and 8 below) and `data/geonames/cities500.txt`.
+
 ## Setup
 
 Python 3.11 with a CUDA build of PyTorch 2.5 installed system-wide.
@@ -100,6 +110,8 @@ pigeot/geocells.py     semantic geocells from admin labels
 pigeot/text.py         overlay filter and script features for OCR text
 pigeot/gazetteer.py    GeoNames place-name matching
 scripts/               download, OCR, embedding, text features, training
+scripts/predict.py     the full model on one image; scripts/app.py serves it as a web page
+run_app.bat            double-click to start the web page
 data/                  OSV-5M subset and GeoNames (not in git)
 outputs/               embeddings, geocells, runs (not in git)
 ```
