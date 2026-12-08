@@ -1,0 +1,11 @@
+# torch 2.5.1+cu121 and torchvision 0.20.1+cu121 come from the system Python (CUDA build)
+transformers==4.49.0
+huggingface_hub<1.0
+easyocr==1.7.2
+scikit-learn
+numpy
+pandas
+pyarrow
+pillow
+sentence-transformers==4.1.0
+langid==1.1.6
