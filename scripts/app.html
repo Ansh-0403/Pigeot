@@ -54,7 +54,7 @@
 </head>
 <body>
 <header>
-  <div><h1>PIGEOT</h1><div class="sub">Image geolocation: StreetCLIP + multi-script OCR + GeoNames</div></div>
+  <div><h1>PIGEOT</h1><div class="sub">Image geolocation: StreetCLIP + multi-script OCR + GeoNames + retrieval refinement</div></div>
   <div id="status">starting</div>
 </header>
 <main>
@@ -84,7 +84,8 @@
       <div id="map"></div>
       <div id="nomap">The map needs an internet connection; the guesses are listed below.</div>
       <div class="legend">
-        <span><span class="sw" style="background:var(--guess)"></span>model's guesses (size = probability)</span>
+        <span><span class="sw" style="background:#2e6ff2;border:2px solid #1d2330"></span>final answer</span>
+        <span><span class="sw" style="background:var(--guess);opacity:.4"></span>top geocells (size = probability)</span>
         <span><span class="sw" style="background:var(--truth)"></span>true location (test images)</span>
         <span><span class="sw" style="background:#98a2b3"></span>vision-only guess</span>
       </div>
@@ -203,9 +204,11 @@ const km = v => v < 10 ? v.toFixed(1) + " km" : Math.round(v).toLocaleString() +
 const place = g => `${regionName(g.country)} <span class="muted">(${g.lat.toFixed(2)}, ${g.lon.toFixed(2)})</span>`;
 
 function show(r) {
-  const g = r.guesses[0];
+  const g = r.best;
   let h = `<div class="muted">Best guess</div><div class="answer">${place(g)}</div>`;
-  h += `<div class="muted">${(g.prob * 100).toFixed(0)}% probability for this cell &middot; ${r.seconds} s</div>`;
+  h += `<div class="muted">top cell ${(r.guesses[0].prob * 100).toFixed(0)}% probability &middot; ${r.seconds} s</div>`;
+  if (g.match_id) h += `<h3>Most similar training photo (sets the exact spot)</h3>
+    <img src="/train_image/${encodeURIComponent(g.match_id)}" alt="closest training photo" style="max-width:100%;border-radius:8px">`;
   if (r.truth) {
     const good = r.error_km <= 750 ? "err-good" : "err-bad";
     h += `<h3>True location</h3><div>${place(r.truth)}</div>`;
@@ -214,7 +217,7 @@ function show(r) {
   } else if (r.text_changed_guess) {
     h += `<div class="muted">Vision alone guessed ${place(r.vision_guess)}; the text changed it.</div>`;
   }
-  h += `<h3>Top 5 guesses</h3><table>`;
+  h += `<h3>Top 5 geocells</h3><table>`;
   for (const x of r.guesses) h += `<tr><td>${place(x)}</td><td style="width:30%"><div class="bar"><i style="width:${(x.prob / r.guesses[0].prob * 100).toFixed(0)}%"></i></div></td><td class="num">${(x.prob * 100).toFixed(1)}%</td></tr>`;
   h += `</table><h3>Text in the image</h3>`;
   if (!r.boxes.length) h += `<div class="muted">No text found. The guess comes from the image alone.</div>`;
@@ -247,10 +250,13 @@ function drawMap(r) {
       .bindTooltip("vision-only guess").addTo(layer);
     pts.push([r.vision_guess.lat, r.vision_guess.lon]);
   }
+  L.circleMarker([r.best.lat, r.best.lon], {radius: 7, color: "#1d2330", weight: 2, fillColor: "#2e6ff2", fillOpacity: 1})
+    .bindTooltip("final answer").addTo(layer);
+  pts.push([r.best.lat, r.best.lon]);
   if (r.truth) {
     L.circleMarker([r.truth.lat, r.truth.lon], {radius: 8, color: "#12b76a", weight: 3, fillOpacity: 0.7})
       .bindTooltip("true location").addTo(layer);
-    L.polyline([[r.truth.lat, r.truth.lon], [r.guesses[0].lat, r.guesses[0].lon]], {color: "#12b76a", dashArray: "6"}).addTo(layer);
+    L.polyline([[r.truth.lat, r.truth.lon], [r.best.lat, r.best.lon]], {color: "#12b76a", dashArray: "6"}).addTo(layer);
     pts.push([r.truth.lat, r.truth.lon]);
   }
   map.fitBounds(L.latLngBounds(pts).pad(0.4), {maxZoom: 6});

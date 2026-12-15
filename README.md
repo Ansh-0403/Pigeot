@@ -22,7 +22,7 @@ Double-click `run_app.bat`. It starts a local web page at http://127.0.0.1:7860 
 - the top five geocells on a map, the country the text points to, and any GeoNames place names it matched;
 - for images from the OSV-5M test set (by file name, or the "Random test image" buttons), the true location and the error in km, next to the error of vision alone.
 
-The map tiles come from OpenStreetMap, so the map needs internet; everything else runs offline. From a terminal, `scripts\predict.py photo.jpg` prints the same result. Both need the trained runs `f_vision` and `tcf_gaz` (steps 7 and 8 below) and `data/geonames/cities500.txt`.
+The map tiles come from OpenStreetMap, so the map needs internet; everything else runs offline. From a terminal, `scripts\predict.py photo.jpg` prints the same result. Both need the final run `pigeot_final` (step 9 below), the training embeddings and `data/geonames/cities500.txt`. Each result also shows the most similar training photo, which sets the exact position.
 
 ## Setup
 
@@ -74,6 +74,11 @@ Set `PIGEOT_DATA` or `PIGEOT_OUTPUTS` to keep data and outputs somewhere other t
 #    (needs data\geonames\cities500.txt from https://download.geonames.org/export/dump/cities500.zip)
 .venv\Scripts\python scripts\text_country_fusion.py --name tcf
 .venv\Scripts\python scripts\text_country_fusion.py --gazetteer --name tcf_gaz
+
+# 9. Final model: MLP geocell head, text and gazetteer, then retrieval refinement
+.venv\Scripts\python scripts\train_fusion.py --mode vision --name v_mlp2048_d5_e20 --img-hidden 2048 --dropout 0.5 --epochs 20
+.venv\Scripts\python scripts\text_country_fusion.py --vision-run v_mlp2048_d5_e20 --gazetteer --refine --name pigeot_final
+.venv\Scripts\python scripts\text_country_fusion.py --vision-run f_vision --gazetteer --refine --name pigeot_linear_refine
 ```
 
 Each training run writes `outputs/runs/<name>/metrics.json`, with the share of predictions within 1, 25, 200, 750 and 2,500 km, the mean and median error in km, and country accuracy.
@@ -88,7 +93,26 @@ Text features per image: a multilingual sentence embedding (paraphrase-multiling
 
 `scripts/text_country_fusion.py` keeps the vision head fixed and adds two terms to its geocell scores on images with text: the log-probability of each cell's country from a text-to-country classifier, and, with `--gazetteer`, a density over cells from place names matched against GeoNames (`pigeot/gazetteer.py`). Their weights are chosen on the validation split, which neither model was trained on.
 
-### Results on the 50k test images
+## Improvements over the PIGEON-style baseline
+
+Two changes to the vision side, both tuned on the validation split only:
+
+- **MLP geocell head.** PIGEON puts one linear layer on the frozen features. A hidden layer of 2,048 units with dropout 0.5, trained for 20 epochs (`--img-hidden 2048`), separates the 960 cells better.
+- **Retrieval refinement** (`pigeot/refine.py`). A geocell is a region, and predicting its centre costs up to a few hundred km. PIGEON refines within cells using its training images; this follows the same idea in a simpler form. Among the training images in the top 10 cells, the one with the best `log p(cell) + cosine similarity / 0.02` (StreetCLIP features) gives the final position. No test image shares a sequence with the training set, so this is not finding near-copies of the same drive, but for 63% of test images some training photo was taken within 25 km.
+
+### Results on all 50k test images
+
+| Model | Within 25 km | 200 km | 750 km | 2,500 km | Median km | Country acc. |
+|---|---|---|---|---|---|---|
+| PIGEON-style baseline (linear head, cell centre) | 2.4% | 33.1% | 66.0% | 85.6% | 383 | 66.9% |
+| + text and gazetteer (`tcf_gaz`) | 2.4% | 33.1% | 66.0% | 85.7% | 382 | 66.9% |
+| MLP head (cell centre) | 2.5% | 35.1% | 68.0% | 86.6% | 350 | 68.3% |
+| Linear head + text + refinement (`pigeot_linear_refine`) | 13.3% | 42.3% | 69.0% | 86.5% | 297 | 70.7% |
+| **PIGEOT: MLP head + text + refinement (`pigeot_final`)** | **13.5%** | **43.2%** | **69.9%** | **86.9%** | **283** | **71.2%** |
+
+Against the baseline, a paired bootstrap over test images gives 95% intervals of -106 to -95 km for the median, +10.8 to +11.5 points within 25 km and +3.6 to +4.3 points within 750 km. 30,090 test images move closer and 19,910 move farther. The demo app (`run_app.bat`) runs `pigeot_final`.
+
+### Text branch results on the 50k test images
 
 Scene text survives the overlay filter in 2.2% of test images (1,111) and 4.5% of training images. The table covers those 1,111 images. On all 50k images every model is within 0.3 points of vision alone.
 
@@ -109,16 +133,13 @@ pigeot/geo.py          haversine distance and evaluation metrics
 pigeot/geocells.py     semantic geocells from admin labels
 pigeot/text.py         overlay filter and script features for OCR text
 pigeot/gazetteer.py    GeoNames place-name matching
+pigeot/refine.py       retrieval refinement inside the top geocells
 scripts/               download, OCR, embedding, text features, training
 scripts/predict.py     the full model on one image; scripts/app.py serves it as a web page
 run_app.bat            double-click to start the web page
 data/                  OSV-5M subset and GeoNames (not in git)
 outputs/               embeddings, geocells, runs (not in git)
 ```
-
-## Still to do
-
-- Optional: PIGEON's cluster-based guess refinement.
 
 ## Licences
 

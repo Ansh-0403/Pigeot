@@ -1,17 +1,19 @@
 """Geolocate any single image with the full PIGEOT model.
 
-Runs the same steps as training, on one image:
-  StreetCLIP features -> frozen vision geocell head (f_vision)
-  multi-script OCR -> overlay filter -> text features -> text-to-country classifier (tcf_gaz)
-  place names in the text -> GeoNames gazetteer (tcf_gaz)
-and combines them with the weights chosen on validation in text_country_fusion.py.
-If the file name is an OSV-5M test image id, the true location is looked up too.
+Runs the same steps as evaluation, on one image:
+  StreetCLIP features -> frozen geocell head (an MLP, or PIGEON's linear head)
+  multi-script OCR -> overlay filter -> text features -> text-to-country classifier
+  place names in the text -> GeoNames gazetteer
+  -> combined geocell scores -> retrieval refinement among similar training images
+with the weights chosen on validation by text_country_fusion.py. If the file name is
+an OSV-5M test image id, the true location is looked up too.
 
     python scripts/predict.py path\\to\\photo.jpg
     python scripts/app.py          # the same model behind a drag-and-drop web page
 
-Needs outputs/runs/f_vision, outputs/runs/tcf_gaz (run text_country_fusion.py --gazetteer
---name tcf_gaz) and data/geonames/cities500.txt.
+Needs the run made by
+    text_country_fusion.py --vision-run v_mlp2048_d5_e20 --gazetteer --refine --name pigeot_final
+(and the vision run it names), the training embeddings, and data/geonames/cities500.txt.
 """
 import json
 import sys
@@ -40,14 +42,16 @@ OCR_HEIGHT = 512  # OSV-5M images are 512 px tall; OCR's minimum box height assu
 
 
 class Predictor:
-    def __init__(self, vision_run: str = "f_vision", fusion_run: str = "tcf_gaz",
-                 cells_file: str = "geocells_50_500.npz", log=print):
+    def __init__(self, fusion_run: str = "pigeot_final", cells_file: str = "geocells_50_500.npz", log=print):
         t0 = time.time()
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         runs = OUTPUTS / "runs"
         self.cells = Geocells.load(OUTPUTS / cells_file)
         fusion = json.loads((runs / fusion_run / "metrics.json").read_text(encoding="utf-8"))
         self.p = fusion["chosen"]
+        self.refine = fusion.get("refine") or {}
+        vision_run = fusion["args"]["vision_run"]
+        v_args = json.loads((runs / vision_run / "metrics.json").read_text(encoding="utf-8"))["args"]
         b = np.load(runs / fusion_run / "predict_bundle.npz")
         self.img_mean, self.img_std = b["img_mean"], b["img_std"]
         self.txt_mean, self.txt_std = b["txt_mean"], b["txt_std"]
@@ -60,7 +64,8 @@ class Predictor:
         dtype = torch.float16 if self.device == "cuda" else torch.float32
         self.clip = CLIPModel.from_pretrained(MODEL, torch_dtype=dtype).eval().to(self.device)
         self.processor = CLIPProcessor.from_pretrained(MODEL)
-        self.head = FusionHead("vision", len(self.img_mean), 1, self.cells.k).to(self.device)
+        self.head = FusionHead("vision", len(self.img_mean), 1, self.cells.k, dropout=v_args.get("dropout", 0.2),
+                               img_hidden=v_args.get("img_hidden", 0)).to(self.device)
         self.head.load_state_dict(torch.load(runs / vision_run / "head.pt", map_location=self.device,
                                              weights_only=True))
         self.head.eval()
@@ -86,9 +91,29 @@ class Predictor:
         self.gaz = Gazetteer(DATA / "geonames" / "cities500.txt")
         self.stop = set(json.loads((runs / fusion_run / "stop_names.json").read_text(encoding="utf-8")))
 
+        self.ret = None
+        if self.refine:
+            log("loading the 200k training images for retrieval")
+            from pigeot.refine import Retriever
+            from train_geocell import load_split
+            x_tr, m_tr = load_split("train", "pooled")
+            self.ret = Retriever(x_tr, self.cells.labels, m_tr.latitude.values, m_tr.longitude.values, self.device)
+            self.train_id, self.train_country = m_tr["id"].to_numpy(), m_tr["country"].to_numpy()
+            del x_tr
+
         truth = pd.read_parquet(DATA / "osv5m" / "test.parquet", columns=["id", "latitude", "longitude", "country"])
         self.truth = truth.set_index("id")
         log(f"ready in {time.time() - t0:.0f} s")
+
+    def locate(self, scores: np.ndarray, pooled: np.ndarray) -> dict:
+        """Final location from geocell scores: the top cell's centre, or retrieval refinement inside the top cells."""
+        k = int(scores.argmax())
+        if self.ret is None:
+            return {"lat": float(self.cells.lat[k]), "lon": float(self.cells.lon[k]),
+                    "country": str(self.cells.country[k])}
+        la, lo, bi = self.ret.refine(scores[None], pooled, self.refine["K"], self.refine["T"], self.refine["m"])
+        return {"lat": float(la[0]), "lon": float(lo[0]), "country": str(self.train_country[bi[0]]),
+                "match_id": str(self.train_id[bi[0]])}
 
     @torch.no_grad()
     def predict(self, img: Image.Image, image_id: str = "") -> dict:
@@ -143,13 +168,16 @@ class Predictor:
         cell = lambda k: {"lat": float(self.cells.lat[k]), "lon": float(self.cells.lon[k]),  # noqa: E731
                           "country": str(self.cells.country[k])}
         out["guesses"] = [{**cell(k), "prob": float(prob[k])} for k in top]
-        out["vision_guess"] = cell(int(L.argmax()))
-        out["text_changed_guess"] = int(L.argmax()) != int(top[0])
+        out["best"] = self.locate(score, pooled)       # the final answer
+        out["vision_guess"] = self.locate(L, pooled)   # the same, without any text evidence
+        out["refined"] = self.ret is not None
+        out["text_changed_guess"] = (abs(out["best"]["lat"] - out["vision_guess"]["lat"]) > 1e-4
+                                     or abs(out["best"]["lon"] - out["vision_guess"]["lon"]) > 1e-4)
 
         if image_id in self.truth.index:
             tr = self.truth.loc[image_id]
             out["truth"] = {"lat": float(tr.latitude), "lon": float(tr.longitude), "country": str(tr.country)}
-            for key, g in (("error_km", out["guesses"][0]), ("vision_error_km", out["vision_guess"])):
+            for key, g in (("error_km", out["best"]), ("vision_error_km", out["vision_guess"])):
                 out[key] = float(haversine_np(tr.latitude, tr.longitude, g["lat"], g["lon"]))
         out["seconds"] = round(time.time() - t0, 2)
         return out
@@ -162,8 +190,9 @@ def main() -> None:
     for path in sys.argv[1:]:
         p = Path(path)
         r = pred.predict(Image.open(p), p.stem)
-        g = r["guesses"][0]
-        print(f"\n{p.name}: {g['lat']:.3f}, {g['lon']:.3f} ({g['country']}), p={g['prob']:.2f}  [{r['seconds']} s]")
+        g = r["best"]
+        print(f"\n{p.name}: {g['lat']:.3f}, {g['lon']:.3f} ({g['country']}), top cell p={r['guesses'][0]['prob']:.2f}"
+              f"  [{r['seconds']} s]")
         if r["scene_text"]:
             print(f"  scene text: {r['scene_text']}")
         for b in r["boxes"]:

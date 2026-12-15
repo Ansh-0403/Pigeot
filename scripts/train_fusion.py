@@ -43,14 +43,16 @@ def load_text(variant: str, split: str, ids: np.ndarray, parts) -> tuple:
 
 
 class FusionHead(nn.Module):
-    def __init__(self, mode: str, d_img: int, d_txt: int, k: int, hidden: int = 512, dropout: float = 0.2):
+    def __init__(self, mode: str, d_img: int, d_txt: int, k: int, hidden: int = 512, dropout: float = 0.2,
+                 img_hidden: int = 0):
         super().__init__()
         self.mode = mode
         if mode == "concat":
             self.joint = nn.Linear(d_img + d_txt, k)
             return
-        if mode != "text":
-            self.img = nn.Linear(d_img, k)
+        if mode != "text":  # PIGEON's linear head, or a one-hidden-layer MLP with --img-hidden
+            self.img = nn.Linear(d_img, k) if not img_hidden else nn.Sequential(
+                nn.Linear(d_img, img_hidden), nn.GELU(), nn.Dropout(dropout), nn.Linear(img_hidden, k))
         if mode != "vision":
             self.txt = nn.Sequential(nn.Linear(d_txt, hidden), nn.GELU(), nn.Dropout(dropout), nn.Linear(hidden, k))
         if mode == "gated":
@@ -86,6 +88,9 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=512)
     ap.add_argument("--val-frac", type=float, default=0.05)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--img-hidden", type=int, default=0, help="hidden units of an MLP image head (0 = linear)")
+    ap.add_argument("--dropout", type=float, default=0.2)
+    ap.add_argument("--weight-decay", type=float, default=1e-4)
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -133,8 +138,9 @@ def main() -> None:
     fit_idx = torch.from_numpy(np.flatnonzero(fit)).to(device)
     val_idx = np.flatnonzero(val)
 
-    head = FusionHead(args.mode, V.shape[1], T.shape[1], cells.k).to(device)
-    opt = torch.optim.AdamW(head.parameters(), lr=args.lr, weight_decay=1e-4)
+    head = FusionHead(args.mode, V.shape[1], T.shape[1], cells.k, dropout=args.dropout,
+                      img_hidden=args.img_hidden).to(device)
+    opt = torch.optim.AdamW(head.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     steps = args.epochs * int(np.ceil(len(fit_idx) / args.batch_size))
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=steps)
 

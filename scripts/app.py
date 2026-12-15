@@ -31,10 +31,11 @@ MAX_UPLOAD = 30 * 1024 * 1024
 PAGE = Path(__file__).resolve().parent / "app.html"
 
 state = {"status": "starting", "log": [], "predictor": None, "error": None, "started": time.time()}
-LOAD_STEPS = 6  # log lines before "ready": imports, StreetCLIP, OCR, text encoder, gazetteer, "ready in"
+LOAD_STEPS = 7  # log lines before "ready": imports, StreetCLIP, OCR, text encoder, gazetteer, retrieval, "ready in"
 predict_lock = threading.Lock()
 
 test = pd.read_parquet(DATA / "osv5m" / "test.parquet", columns=["id", "path"]).set_index("id")
+train = pd.read_parquet(DATA / "osv5m" / "train.parquet", columns=["id", "path"]).set_index("id")
 with_text = pd.read_parquet(OUTPUTS / "runs" / "tcf_gaz" / "test_predictions.parquet", columns=["id", "has_text"])
 text_ids = with_text.id[with_text.has_text].tolist()
 
@@ -80,11 +81,12 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/random"):
             pool = text_ids if "text=1" in self.path else test.index
             self.send_json({"id": random.choice(list(pool))})
-        elif self.path.startswith("/image/"):
-            image_id = self.path[len("/image/"):]
-            if image_id not in test.index:  # only ids from the test index, never a raw path
+        elif self.path.startswith(("/image/", "/train_image/")):
+            table = test if self.path.startswith("/image/") else train
+            image_id = self.path.rsplit("/", 1)[1]
+            if image_id not in table.index:  # only ids from the split's index, never a raw path
                 return self.send_json({"error": "unknown image"}, 404)
-            self.send(200, (DATA / "osv5m" / test.loc[image_id, "path"]).read_bytes(), "image/jpeg")
+            self.send(200, (DATA / "osv5m" / table.loc[image_id, "path"]).read_bytes(), "image/jpeg")
         else:
             self.send_json({"error": "not found"}, 404)
 

@@ -52,6 +52,9 @@ T_GRID = [0.0, 0.3, 0.5, 0.7, 0.9]
 G_GRID = [0.0, 0.1, 0.25, 0.5, 1.0]
 SIGMA_GRID = [50.0, 200.0]
 MINPOP_GRID = [0, 15000]
+REF_K = [5, 10, 20, 40]          # retrieval refinement: cells searched,
+REF_T = [0.01, 0.02, 0.05]       # similarity temperature,
+REF_M = [1, 3]                   # and number of neighbours averaged
 
 
 def score(m: dict) -> float:
@@ -71,6 +74,8 @@ def main() -> None:
     ap.add_argument("--val-frac", type=float, default=0.05)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--gazetteer", action="store_true", help="add GeoNames place-name matches as a third term")
+    ap.add_argument("--refine", action="store_true",
+                    help="refine every prediction by retrieving similar training images (pigeot/refine.py)")
     args = ap.parse_args()
     torch.manual_seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -94,7 +99,9 @@ def main() -> None:
 
     # --- frozen vision head --------------------------------------------------------
     mean, std = x_tr[fit].mean(0), x_tr[fit].std(0) + 1e-6
-    head = FusionHead("vision", x_tr.shape[1], t_tr.shape[1], cells.k).to(device)
+    v_args = json.loads((OUTPUTS / "runs" / args.vision_run / "metrics.json").read_text(encoding="utf-8"))["args"]
+    head = FusionHead("vision", x_tr.shape[1], t_tr.shape[1], cells.k, dropout=v_args.get("dropout", 0.2),
+                      img_hidden=v_args.get("img_hidden", 0)).to(device)
     head.load_state_dict(torch.load(OUTPUTS / "runs" / args.vision_run / "head.pt", map_location=device))
     head.eval()
 
@@ -171,13 +178,16 @@ def main() -> None:
                    "test_images_with_match": int(sum(any(n not in stop for n in c) for c in c_te))}
         print(f"gazetteer: {n_names}", flush=True)
 
-    def fuse(L, P, w, b, t, G=None, g=0.0):
+    def fused_scores(L, P, w, b, t, G=None, g=0.0):
         bonus = (P - b * log_prior)[:, cell_c]
         on = np.exp(P.max(1)) >= t
         s = L + w * bonus * on[:, None]
         if G is not None and g > 0:
             s = s + g * G
-        return s.argmax(1)
+        return s
+
+    def fuse(*a, **kw):
+        return fused_scores(*a, **kw).argmax(1)
 
     def metrics(k, meta):
         return geo_metrics(cells.lat[k], cells.lon[k], meta.latitude.values, meta.longitude.values,
@@ -218,6 +228,45 @@ def main() -> None:
                       "fused": geo_metrics(plat, plon, m_te.latitude, m_te.longitude, pc, m_te.country)}
     print("test:", json.dumps(results, indent=2), flush=True)
 
+    # --- optional retrieval refinement, applied to every image ------------------------------
+    refine = {}
+    if args.refine:
+        from pigeot.refine import Retriever
+        S_val = img_logits(x_tr[val])
+        S_val[val_t[val]] = fused_scores(L_val, P_val, w, b, t, G_val[(sg, mp)], g)
+        S_te = img_logits(x_te)
+        S_te[te_t] = fused_scores(L_te, P_te, w, b, t, G_te[(sg, mp)], g)
+        mva = m_tr[val]
+        ret = Retriever(x_tr[fit], cells.labels[fit], m_tr.latitude.values[fit], m_tr.longitude.values[fit], device)
+        rgrid = []
+        for K, temp, mm in itertools.product(REF_K, REF_T, REF_M):
+            la, lo, _ = ret.refine(S_val, x_tr[val], K, temp, mm)
+            gm = geo_metrics(la, lo, mva.latitude.values, mva.longitude.values)
+            rgrid.append({"K": K, "T": temp, "m": mm, "score": score(gm), "median_km": gm["median_km"],
+                          "acc@25km": gm["acc@25km"]})
+        rgrid.sort(key=lambda r: -r["score"])
+        K, temp, mm = rgrid[0]["K"], rgrid[0]["T"], rgrid[0]["m"]
+        centre_val = score(metrics(S_val.argmax(1), mva))
+        print(f"val (all images): cell centre score {centre_val:.2f} -> refined {rgrid[0]['score']:.2f} "
+              f"with K={K} T={temp} m={mm}", flush=True)
+        del ret
+        torch.cuda.empty_cache()
+        # test: the database is the whole training split
+        ret = Retriever(x_tr, cells.labels, m_tr.latitude.values, m_tr.longitude.values, device)
+        rlat, rlon, bi = ret.refine(S_te, x_te, K, temp, mm)
+        rcountry = m_tr.country.values[bi]
+        k_te = S_te.argmax(1)
+        final = {}
+        for part, sel in (("all", np.ones(len(m_te), bool)), ("with_text", te_t), ("without_text", ~te_t)):
+            ms = m_te[sel]
+            final[part] = {"cell_centre": metrics(k_te[sel], ms),
+                           "refined": geo_metrics(rlat[sel], rlon[sel], ms.latitude.values, ms.longitude.values,
+                                                  rcountry[sel], ms.country.values)}
+        results["final"] = final
+        refine = {"K": K, "T": temp, "m": mm, "val_cell_centre_score": centre_val, "val_grid_top10": rgrid[:10]}
+        print("final:", json.dumps(final, indent=2), flush=True)
+        plat, plon, pc = rlat, rlon, rcountry
+
     torch.save(clf.state_dict(), run / "text_country.pt")
     # everything pigeot/predict.py needs to score a new image without reloading the training data
     np.savez(run / "predict_bundle.npz", img_mean=mean, img_std=std, txt_mean=t_mean, txt_std=t_std,
@@ -226,6 +275,7 @@ def main() -> None:
                                          encoding="utf-8")
     (run / "metrics.json").write_text(json.dumps({
         "args": vars(args), "chosen": {"w": w, "b": b, "t": t, "g": g, "sigma": sg, "minpop": mp},
+        "refine": refine,
         "gazetteer": n_names, "val_text_country_acc": best,
         "test": results, "val_grid_top10": grid[:10], "val_vision": base_val, "history": history,
     }, indent=2), encoding="utf-8")
